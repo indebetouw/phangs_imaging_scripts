@@ -337,6 +337,7 @@ if casa_enabled:
                 do_recombine_cubes=False,
                 do_export_to_fits=True,
                 do_cleanup=True,
+                do_cleanup_in_gather=False,
                 convergence_fracflux=0.01,
                 convergence_noise_z_threshold=None,
                 singlescale_threshold_value=1.0,
@@ -391,8 +392,18 @@ if casa_enabled:
                 If True, singlescale clean.
             do_revert_to_singlescale : bool
                 If True, revert to singlescale clean.
+            do_recombine_cubes : bool
+                If True, gather the chunks into final cubes once all chunks are imaged.
             do_export_to_fits : bool
                 If True, export ms data folders into fits-format image cube files.
+            do_cleanup : bool
+                If True, remove the per-chunk imaging products once the cubes are
+                gathered and exported.
+            do_cleanup_in_gather : bool
+                If True, remove each stage's per-chunk imaging products as soon as
+                that stage is gathered into cubes, rather than at the end. Lowers
+                the peak disk usage, but means a stage cannot be re-gathered without
+                re-imaging. Not switched on by do_all. Default is False.
             convergence_fracflux : float
                 Fractional flux convergence threshold for multiscale clean. Default is 0.01.
             convergence_noise_z_threshold : float
@@ -492,6 +503,7 @@ if casa_enabled:
                     do_recombine_cubes=do_recombine_cubes,
                     do_export_to_fits=do_export_to_fits,
                     do_cleanup=do_cleanup,
+                    do_cleanup_in_gather=do_cleanup_in_gather,
                     convergence_fracflux=convergence_fracflux,
                     convergence_noise_z_threshold=convergence_noise_z_threshold,
                     channel_noise_sigma_threshold=channel_noise_sigma_threshold,
@@ -920,6 +932,12 @@ if casa_enabled:
                                   overwrite=False):
             '''
             Gather the chunked data into a final cube.
+
+            Returns
+            -------
+            complete : bool
+                True if every image type with chunks on disk now has a final
+                cube, i.e. the chunks can safely be removed.
             '''
 
             if root_name is not None:
@@ -944,6 +962,9 @@ if casa_enabled:
                 effective_imaging_dir = self._orig_imaging_dir
             else:
                 effective_imaging_dir = self._this_imaging_dir
+
+            # Track image types whose final cube could not be made
+            incomplete_types = []
 
             # With the chunk names sorted, concat into cubes
             for img_type in fname_dict:
@@ -976,6 +997,10 @@ if casa_enabled:
                     continue
 
                 if len(chunk_fname_dict[img_type]) != self.nchunks:
+                    # Only a partial set of chunks is a problem: if none exist, there is
+                    # nothing to lose by cleaning up
+                    if len(chunk_fname_dict[img_type]) > 0:
+                        incomplete_types.append(img_type)
                     logger.error("Existing imaging products for type {} do not match the expected number of chunks.".format(img_type) +
                                 "This cube will not be made.")
                     if len(missing_chunks) > 0:
@@ -1008,6 +1033,11 @@ if casa_enabled:
                     im.done()
                     ia.close()
 
+                if not (os.path.exists(fname_dict[img_type]) or
+                        os.path.exists(self._orig_imaging_dir + fname_dict[img_type])):
+                    logger.error(f"Cube {fname_dict[img_type]} was not written.")
+                    incomplete_types.append(img_type)
+
             # (optional) clean up the per chunk imaging products
             if remove_chunks:
                 logger.info("Removing chunked imaging products for image type {}".format(root_name))
@@ -1016,6 +1046,8 @@ if casa_enabled:
                         continue
                     for chunk_imagename in chunk_fname_dict[img_type]:
                         os.system("rm -rf {}".format(chunk_imagename))
+
+            return len(incomplete_types) == 0
 
 
         @CleanCallFunctionDecorator
@@ -1160,73 +1192,99 @@ if casa_enabled:
                         wipe_first=True)
 
 
-        @CleanCallFunctionDecorator
         def task_read_clean_mask(
                 self,
-                clean_call=None,
-                target=None,
-                config=None,
-                product=None,
+                chunk_num=None,
         ):
             """
             Identify the clean mask associated with the target and
             product, read it from disk (in FITS form) and align it to the
-            astrometry and grid of the current imaging.
+            astrometry and grid of the current imaging of each chunk.
+
+            Each chunk's current image (typically the dirty image) is used
+            as the template, so the mask is regridded onto that chunk's
+            spatial grid and channel range only. This mirrors
+            ImagingHandler.task_read_clean_mask().
+
+            Parameters
+            ----------
+            chunk_num : int, list or None
+                If None, will loop through all chunks. If a list or integer are given,
+                this will loop through only the specified chunk numbers defined in
+                `ImagingChunkedHandler.chunk_params`.
             """
 
-            # TODO: check the import and align can be done efficiently per chunk
-            # Otherwise, we need the ability to only do this operation once, then split
+            chunks_iter = self.return_valid_chunks(chunk_num=chunk_num)
 
-            raise NotImplementedError
-
-            if target is None:
-                logger.warning("Require a target. Returning.")
-                return ()
-
-            # if config is None:
-            #    logger.warning("Require a config. Returning.")
-            #    return()
-
-            if product is None:
-                logger.warning("Require a product. Returning.")
-                return ()
-
-            # Could add an error check here that the template imaging exists
-
-            this_cleanmask = self._kh.get_cleanmask_filename(target=target, product=product)
+            this_cleanmask = self._kh.get_cleanmask_filename(target=self.target, product=self.product)
             if this_cleanmask is None:
-                logger.info("No clean mask found for target " + target + " product " + product)
-                # AKL - propose to deprecate
-                # clean_call.set_param('usemask','pb')
+                logger.info("No clean mask found for target " + self.target + " product " + self.product)
                 return ()
 
             logger.info("")
             logger.info("&%&%&%&%&%&%&%&%&%&%&%&%&%")
-            logger.info("Reading and aligning clean mask.")
-            logger.info('From target ' + target + ' product ' + product)
-            logger.info('To ' + clean_call.get_param('imagename'))
+            logger.info(f"Reading and aligning clean mask for {len(chunks_iter)} chunks.")
+            logger.info('From target ' + self.target + ' product ' + self.product)
+            logger.info('Mask file: ' + this_cleanmask)
             logger.info("&%&%&%&%&%&%&%&%&%&%&%&%&%")
             logger.info("")
 
             if self._dry_run:
                 return ()
-            if not casa_enabled:
-                return ()
 
-            # Get fname dict
-            fname_dict = self._fname_dict(product=product, imagename=clean_call.get_param('imagename'),
+            for ii, this_chunk_num in enumerate(chunks_iter):
+
+                fname_dict = self._fname_dict(self.chunk_params[this_chunk_num]['full_imagename'],
+                                              imaging_method=self.imaging_method)
+
+                # As in ImagingHandler, align to the SD image grid for sdintimaging
+                if self.imaging_method == 'sdintimaging':
+                    template_name = fname_dict['image'].replace('.joint.', '.sd.')
+                else:
+                    template_name = fname_dict['image']
+
+                if not os.path.isdir(template_name):
+                    logger.warning(f"Template image not found for chunk {this_chunk_num}: {template_name}. "
+                                   "Make the dirty image first. Skipping this chunk.")
+                    continue
+
+                logger.info(f"Aligning clean mask to chunk {this_chunk_num} ({ii + 1} of {len(chunks_iter)}): "
+                            f"{fname_dict['mask']}")
+
+                msr.import_and_align_mask(in_file=this_cleanmask,
+                                          out_file=fname_dict['mask'],
+                                          template=template_name,
+                                          blank_to_match=True)
+
+            return ()
+
+        def _use_pb_mask_if_no_mask(self, clean_call):
+            """
+            If no mask exists on disk for this clean call (e.g. no clean mask
+            was found, or none was supplied) and no user mask is defined in
+            the clean parameter file, fall back to a primary beam based mask.
+            This mirrors the check in ImagingHandler.recipe_phangsalma_imaging().
+            """
+
+            fname_dict = self._fname_dict(clean_call.get_param('imagename'),
                                           imaging_method=self.imaging_method)
 
-            # import_and_align_mask
-            msr.import_and_align_mask(in_file=this_cleanmask,
-                                      out_file=fname_dict['mask'],
-                                      template=fname_dict['image'],
-                                      blank_to_match=True)
-            # AKL - propose to deprecate
-            # clean_call.set_param('usemask','user')
+            mask_name = fname_dict['mask']
+            if os.path.isdir(mask_name):
+                return
 
-            # if imaging_method == 'sdintimaging':
-            #     os.system('cp -r %s %s' % (out_file, out_file.replace('.joint.cube', '.int.cube')))
+            logger.warning("I looked for this and did not find it: " + mask_name)
+            if (clean_call.get_param('usemask') == "user") and (clean_call.get_param('mask') is not None) and (
+                    clean_call.get_param('mask') != ''):
+                logger.debug(f"Using the user mask \"{clean_call.get_param('mask')}\" "
+                             "as defined in the clean parameter file.")
+            else:
+                logger.warning("No mask found, we will use a pblimit mask.")
+                clean_call.set_param('usemask', 'pb')
+                if clean_call.get_param('pblimit') is None:
+                    clean_call.set_param('pbmask', 0.5)
+                else:
+                    clean_call.set_param('pbmask', clean_call.get_param('pblimit'))
 
 
         @CleanCallFunctionDecorator
@@ -1283,7 +1341,11 @@ if casa_enabled:
                     logger.warning("I expected a multiscale or mtmfs deconvolver but got " + str(
                         this_clean_call.get_param('deconvolver')) + ".")
                     raise Exception("Incorrect clean call! Should have a multiscale or mtmfs deconvolver.")
-                
+
+                # If there is no mask in place (no clean mask found, or none
+                # supplied), fall back to a primary beam based mask
+                self._use_pb_mask_if_no_mask(this_clean_call)
+
                 # If we've masked noise channels, make sure we use the mask
                 if channel_noise_sigma_threshold is not None:
                     this_clean_call.set_param("usemask", "user")
@@ -1647,9 +1709,26 @@ if casa_enabled:
 
         @CleanCallFunctionDecorator
         def task_complete_gather_into_cubes(self, root_name='all',
-                                            remove_chunks=False, overwrite=False):
+                                            remove_chunks=False, overwrite=False,
+                                            do_cleanup_in_gather=False):
             '''
             Intended to create a final set of cubes.
+
+            Parameters
+            ----------
+            root_name : str or None
+                Which cube stage to gather ('dirty', 'singlescale', 'multiscale',
+                None for the current imaging), or 'all' for every stage.
+            remove_chunks : bool
+                Passed to ``task_gather_into_cube``.
+            overwrite : bool
+                Overwrite existing cubes.
+            do_cleanup_in_gather : bool
+                If True, run ``task_cleanup`` on the chunks of each stage as soon as
+                that stage's cubes are gathered, rather than keeping every chunk on
+                disk until the end. This roughly halves the peak disk usage, but
+                means a stage cannot be re-gathered without re-imaging. Chunks are
+                only removed if every cube for that stage was made. Default False.
             '''
 
             if self.skip_target:
@@ -1665,11 +1744,35 @@ if casa_enabled:
                     raise Exception("Cannot find {0} in accepted types: {1}".format(root_name, accepted_root_names))
                 root_names = [root_name]
 
+            incomplete_roots = []
+
             for root in root_names:
 
-                self.task_gather_into_cube(root_name=root,
-                                           remove_chunks=remove_chunks,
-                                           overwrite=overwrite)
+                complete = self.task_gather_into_cube(root_name=root,
+                                                      remove_chunks=remove_chunks,
+                                                      overwrite=overwrite)
+
+                if not complete:
+                    incomplete_roots.append(root)
+
+                if not do_cleanup_in_gather:
+                    continue
+
+                if not complete:
+                    logger.warning(f"Not all cubes were made for stage {root}. Keeping its chunks.")
+                    continue
+
+                if root is None:
+                    # Cleaning up with no tag removes every product of the chunk, tagged
+                    # stages included, so only do it once all of those are safely gathered
+                    other_roots = [r for r in accepted_root_names if r is not None]
+                    if not all(r in root_names and r not in incomplete_roots for r in other_roots):
+                        logger.warning("Not every stage was gathered into cubes. "
+                                       "Keeping the untagged chunks, since removing them would remove all stages.")
+                        continue
+
+                logger.info(f"Cleaning up chunks for stage {root}")
+                self.task_cleanup(tag=root)
 
         @CleanCallFunctionDecorator
         def task_export_to_fits(
@@ -1771,6 +1874,7 @@ if casa_enabled:
                 do_recombine_cubes=False,
                 do_export_to_fits=True,
                 do_cleanup=True,
+                do_cleanup_in_gather=False,
                 convergence_fracflux=0.01,
                 convergence_noise_z_threshold=None,
                 channel_noise_sigma_threshold=None,
@@ -1838,14 +1942,8 @@ if casa_enabled:
                                                 tag='dirty')
 
                 # Read and align the clean mask to the astrometry of the image.
-                do_read_clean_mask = False
                 if do_read_clean_mask:
-                    raise NotImplementedError
-                #     self.task_read_clean_mask(
-                #         # AKL - propose to deprecate interaction with the clean_call here
-                #         clean_call=clean_call,
-                #         target=target, config=config, product=product,
-                #         imaging_method=imaging_method)
+                    self.task_read_clean_mask(chunk_num=chunk_to_iter)
 
                 # Mask noise channels if we have a sigma threshold defined
                 if channel_noise_sigma_threshold is not None:
@@ -1895,7 +1993,8 @@ if casa_enabled:
             # Ensure products are re-combined into cubes. Do this in the current imaging directory
             if do_recombine_cubes:
                 if chunk_num is None:
-                    self.task_complete_gather_into_cubes(root_name='all')
+                    self.task_complete_gather_into_cubes(root_name='all',
+                                                         do_cleanup_in_gather=do_cleanup_in_gather)
 
                     # Export the products of the current clean to FITS files.
                     if do_export_to_fits:
